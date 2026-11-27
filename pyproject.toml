@@ -1,0 +1,12 @@
+[project]
+name = "de-agent-tests"
+version = "2.0.0"
+description = "Unit and Integration Test Suite for Data Engineering Agent (Stage 1-2)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --strict-markers"
+filterwarnings = [
+    "ignore::DeprecationWarning:starlette.*"
+]
