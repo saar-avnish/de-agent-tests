@@ -145,7 +145,7 @@ def test_workspace_files_filtering(isolate_workspace):
 
 
 def test_zero_disk_ephemeral_execution(saas_billing_payload):
-    """Verifies that running without an isolated workspace directory leaves zero files on host disk."""
+    """Verifies that running without an isolated workspace directory leaves zero .duckdb or .wal files on host disk."""
     import backend
     routes.reset_workspace_dir()
     resp = client.post("/api/stages/run-to-stage-2", json={"planner": saas_billing_payload})
@@ -154,6 +154,8 @@ def test_zero_disk_ephemeral_execution(saas_billing_payload):
 
     tests_root = Path(__file__).resolve().parents[2]
     backend_root = Path(backend.__file__).resolve().parents[1]
-    for check_root in (tests_root, backend_root):
+    for check_root in (tests_root, backend_root, tests_root.parent):
         assert not (check_root / "dbt_workspace").exists()
         assert not (check_root / "dev.duckdb").exists()
+        leftover_duckdb = list(check_root.glob("*.duckdb*")) + list(check_root.glob("*.wal"))
+        assert leftover_duckdb == []

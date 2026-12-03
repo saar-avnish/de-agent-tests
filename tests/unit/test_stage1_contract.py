@@ -251,3 +251,156 @@ def test_pii_violation_fixture_rejected(pii_violation_payload):
     with pytest.raises(ValidationError) as exc:
         PlannerContract.model_validate(pii_violation_payload)
     assert "pii_type" in str(exc.value).lower()
+
+
+def test_canonical_medallion_four_layers_and_kimball_fields():
+    payload = {
+        "project_name": "medallion_retail_dw",
+        "warehouse": "duckdb",
+        "domain": "retail",
+        "sources": [],
+        "models": [
+            {
+                "name": "brz_pos_orders",
+                "layer": "bronze",
+                "sub_layer": "raw_ingestion",
+                "kimball_type": "source_mirror",
+                "domain": "retail",
+                "estimated_row_count": 50000,
+                "grain": ["order_id"],
+                "columns": [
+                    {"name": "order_id", "data_type": "integer", "column_role": "primary_key"}
+                ],
+            },
+            {
+                "name": "stg_pos_orders",
+                "layer": "silver",
+                "sub_layer": "cleansed_staging",
+                "kimball_type": "staging",
+                "domain": "retail",
+                "estimated_row_count": 50000,
+                "grain": ["order_id"],
+                "dependencies": ["ref('brz_pos_orders')"],
+                "columns": [
+                    {"name": "order_id", "data_type": "integer", "column_role": "primary_key"}
+                ],
+            },
+            {
+                "name": "int_pos_orders_enriched",
+                "layer": "silver",
+                "kimball_type": "intermediate",
+                "domain": "retail",
+                "estimated_row_count": 50000,
+                "grain": ["order_id"],
+                "dependencies": ["ref('stg_pos_orders')"],
+                "columns": [
+                    {"name": "order_id", "data_type": "integer", "column_role": "primary_key"}
+                ],
+            },
+            {
+                "name": "dim_customers",
+                "layer": "gold",
+                "kimball_type": "dimension",
+                "scd_type": "type_2",
+                "domain": "retail",
+                "estimated_row_count": 10000,
+                "grain": ["customer_id"],
+                "dependencies": ["ref('int_pos_orders_enriched')"],
+                "columns": [
+                    {"name": "customer_id", "data_type": "integer", "column_role": "natural_key"}
+                ],
+            },
+            {
+                "name": "brg_customer_segments",
+                "layer": "gold",
+                "kimball_type": "bridge",
+                "domain": "retail",
+                "estimated_row_count": 12000,
+                "grain": ["customer_id", "segment_id"],
+                "dependencies": ["ref('dim_customers')"],
+                "columns": [
+                    {"name": "customer_id", "data_type": "integer", "column_role": "foreign_key"},
+                    {"name": "segment_id", "data_type": "integer", "column_role": "foreign_key"},
+                ],
+            },
+            {
+                "name": "fct_retail_orders",
+                "layer": "gold",
+                "kimball_type": "fact",
+                "domain": "retail",
+                "estimated_row_count": 1500000,
+                "is_time_series": True,
+                "grain": ["order_id"],
+                "dependencies": ["ref('int_pos_orders_enriched')"],
+                "columns": [
+                    {"name": "order_id", "data_type": "integer", "column_role": "primary_key"},
+                    {"name": "net_amount", "data_type": "numeric", "column_role": "measure"},
+                ],
+            },
+            {
+                "name": "agg_daily_retail_sales",
+                "layer": "platinum",
+                "kimball_type": "aggregate",
+                "domain": "retail",
+                "estimated_row_count": 120000,
+                "grain": ["order_date"],
+                "dependencies": ["ref('fct_retail_orders')"],
+                "columns": [
+                    {"name": "order_date", "data_type": "date", "column_role": "audit_timestamp"},
+                    {"name": "total_revenue", "data_type": "numeric", "column_role": "measure"},
+                ],
+            },
+            {
+                "name": "obt_retail_analytics",
+                "layer": "platinum",
+                "kimball_type": "obt",
+                "domain": "retail",
+                "estimated_row_count": 1500000,
+                "grain": ["order_id"],
+                "dependencies": ["ref('fct_retail_orders')", "ref('dim_customers')"],
+                "columns": [
+                    {"name": "order_id", "data_type": "integer", "column_role": "attribute"}
+                ],
+            },
+        ],
+    }
+    contract = PlannerContract.model_validate(payload)
+    assert len(contract.models) == 8
+    dim = next(m for m in contract.models if m.name == "dim_customers")
+    assert dim.kimball_type.value == "dimension"
+    assert "valid_from" in [c.name for c in dim.columns]
+
+
+@pytest.mark.parametrize(
+    "layer,bad_name",
+    [
+        ("bronze", "stg_orders"),
+        ("silver", "brz_orders"),
+        ("gold", "agg_orders"),
+        ("platinum", "dim_customers"),
+    ],
+)
+def test_canonical_medallion_prefix_mismatch_rejected(layer, bad_name):
+    data = sample_valid_planner_dict()
+    data["models"][0]["layer"] = layer
+    data["models"][0]["name"] = bad_name
+    with pytest.raises(ValidationError) as exc:
+        PlannerContract.model_validate(data)
+    assert layer in str(exc.value).lower()
+
+
+def test_dimension_without_scd_type_rejected():
+    data = sample_valid_planner_dict()
+    dim_missing_scd = {
+        "name": "dim_products",
+        "layer": "gold",
+        "kimball_type": "dimension",
+        "domain": "sales",
+        "estimated_row_count": 5000,
+        "grain": ["product_id"],
+        "columns": [{"name": "product_id", "data_type": "integer", "column_role": "primary_key"}],
+    }
+    data["models"] = [dim_missing_scd]
+    with pytest.raises(ValidationError) as exc:
+        PlannerContract.model_validate(data)
+    assert "scd_type" in str(exc.value)

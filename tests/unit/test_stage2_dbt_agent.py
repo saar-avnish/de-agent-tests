@@ -164,6 +164,12 @@ def test_scaffolder_and_dbt_adapter_validation(ecommerce_medallion_payload, tmp_
     assert (workspace_dir / "dbt_project.yml").exists()
     assert (workspace_dir / "profiles.yml").exists()
 
+    profiles_dict = yaml.safe_load((workspace_dir / "profiles.yml").read_text(encoding="utf-8"))
+    duckdb_path = profiles_dict[planner.project_name]["outputs"]["dev"]["path"]
+    assert duckdb_path == (workspace_dir.resolve() / "sandbox.duckdb").as_posix()
+    assert "\\" not in duckdb_path
+    assert ":memory:" not in duckdb_path
+
     stg_yaml = workspace_dir / "models" / "staging" / "_stg_orders_properties.yml"
     assert stg_yaml.exists()
     stg_content = yaml.safe_load(stg_yaml.read_text())
@@ -173,6 +179,16 @@ def test_scaffolder_and_dbt_adapter_validation(ecommerce_medallion_payload, tmp_
     parse_result = adapter.parse()
     assert parse_result.exit_code == 0
     assert parse_result.success is True
+
+    db_info = adapter.inspect_duckdb()
+    assert db_info["catalog"] == "sandbox"
+
+
+def test_verify_runtime_releases_sandbox_duckdb_lock():
+    """Verifies DbtAdapter.verify_runtime uses temporary sandbox.duckdb and cleans up without PermissionError."""
+    res = DbtAdapter.verify_runtime(warehouse="duckdb", project_name="sandbox_verify_dw")
+    assert res.exit_code == 0
+    assert res.success is True
 
 
 def test_dotted_dependency_resolves_to_source_in_sql_stub(cloud_finops_payload, tmp_path):
@@ -209,3 +225,133 @@ def test_domain_pipelines_end_to_end(fixture_name, request, tmp_path):
     assert report.stages[0].status == "PASSED"
     assert report.stages[1].stage_name == "Stage 2: Graph, Strategy & dbt Synthesis Gate"
     assert report.stages[1].status == "PASSED"
+
+
+def test_canonical_bronze_to_platinum_pipeline_end_to_end(tmp_path):
+    payload = {
+        "project_name": "medallion_retail_dw",
+        "warehouse": "duckdb",
+        "domain": "retail",
+        "sources": [
+            {
+                "name": "raw_pos",
+                "schema_name": "raw_pos",
+                "tables": [
+                    {
+                        "name": "orders",
+                        "columns": [
+                            {"name": "order_id", "data_type": "integer", "column_role": "primary_key", "data_tests": ["unique", "not_null"]},
+                            {"name": "customer_id", "data_type": "integer", "column_role": "foreign_key"},
+                            {"name": "gross_amount", "data_type": "numeric", "column_role": "measure"},
+                        ],
+                    }
+                ],
+            }
+        ],
+        "models": [
+            {
+                "name": "brz_pos_orders",
+                "layer": "bronze",
+                "sub_layer": "raw_ingestion",
+                "kimball_type": "source_mirror",
+                "domain": "retail",
+                "estimated_row_count": 50000,
+                "grain": ["order_id"],
+                "dependencies": ["raw_pos.orders"],
+                "columns": [
+                    {"name": "order_id", "data_type": "integer", "column_role": "primary_key", "data_tests": ["unique", "not_null"]},
+                    {"name": "customer_id", "data_type": "integer", "column_role": "foreign_key"},
+                    {"name": "gross_amount", "data_type": "numeric", "column_role": "measure"},
+                ],
+                "tdd_fixtures": [],
+            },
+            {
+                "name": "stg_pos_orders",
+                "layer": "silver",
+                "sub_layer": "cleansed_staging",
+                "kimball_type": "staging",
+                "domain": "retail",
+                "estimated_row_count": 50000,
+                "grain": ["order_id"],
+                "dependencies": ["ref('brz_pos_orders')"],
+                "columns": [
+                    {"name": "order_id", "data_type": "integer", "column_role": "primary_key", "data_tests": ["unique", "not_null"]},
+                    {"name": "customer_id", "data_type": "integer", "column_role": "foreign_key"},
+                    {"name": "net_amount", "data_type": "numeric", "column_role": "measure"},
+                ],
+                "tdd_fixtures": [
+                    {
+                        "test_name": "test_stg_pos_orders_normalization",
+                        "given": [
+                            {
+                                "input": "ref('brz_pos_orders')",
+                                "rows": [{"order_id": 101, "customer_id": 7, "gross_amount": 120.0}],
+                            }
+                        ],
+                        "expect": {
+                            "rows": [{"order_id": 101, "customer_id": 7, "net_amount": 120.0}],
+                        },
+                    }
+                ],
+            },
+            {
+                "name": "dim_customers",
+                "layer": "gold",
+                "kimball_type": "dimension",
+                "scd_type": "type_2",
+                "domain": "retail",
+                "estimated_row_count": 25000,
+                "grain": ["customer_id"],
+                "dependencies": ["ref('stg_pos_orders')"],
+                "columns": [
+                    {"name": "customer_id", "data_type": "integer", "column_role": "primary_key", "data_tests": ["unique", "not_null"]}
+                ],
+                "tdd_fixtures": [],
+            },
+            {
+                "name": "fct_retail_orders",
+                "layer": "gold",
+                "kimball_type": "fact",
+                "domain": "retail",
+                "estimated_row_count": 1500000,
+                "is_time_series": True,
+                "grain": ["order_id"],
+                "dependencies": ["ref('stg_pos_orders')", "ref('dim_customers')"],
+                "columns": [
+                    {"name": "order_id", "data_type": "integer", "column_role": "primary_key", "data_tests": ["unique", "not_null"]},
+                    {"name": "order_date", "data_type": "date", "column_role": "audit_timestamp"},
+                    {"name": "net_amount", "data_type": "numeric", "column_role": "measure"},
+                ],
+                "tdd_fixtures": [],
+            },
+            {
+                "name": "agg_daily_retail_sales",
+                "layer": "platinum",
+                "kimball_type": "aggregate",
+                "domain": "retail",
+                "estimated_row_count": 120000,
+                "grain": ["order_date"],
+                "dependencies": ["ref('fct_retail_orders')"],
+                "columns": [
+                    {"name": "order_date", "data_type": "date", "column_role": "primary_key", "data_tests": ["unique", "not_null"]},
+                    {"name": "total_revenue", "data_type": "numeric", "column_role": "measure"},
+                ],
+                "tdd_fixtures": [],
+            },
+        ],
+    }
+
+    planner = PlannerContract.model_validate(payload)
+    ws = tmp_path / "medallion_ws"
+    chain = GateChainPipeline(workspace_dir=ws)
+    report = chain.run(planner=planner)
+
+    assert report.success is True
+    assert report.short_circuited is False
+    assert len(report.stages) == 2
+    assert report.stages[0].status == "PASSED"
+    assert report.stages[1].status == "PASSED"
+    assert (ws / "models" / "bronze" / "brz_pos_orders.sql").exists()
+    assert (ws / "models" / "silver" / "stg_pos_orders.sql").exists()
+    assert (ws / "models" / "gold" / "fct_retail_orders.sql").exists()
+    assert (ws / "models" / "platinum" / "agg_daily_retail_sales.sql").exists()
